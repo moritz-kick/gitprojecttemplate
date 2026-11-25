@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+set -u
+
+NS=${1:?namespace}
+IMAGE=${2:?image}
+shift 2
+EXTRA_IMAGES=("$@")
+ROUNDS=${ROUNDS:-3}
+BURSTS=${BURSTS:-"1 2 4 8"}
+SPREAD=${SPREAD:-4}
+FILL_MAX=${FILL_MAX:-16}
+TIMEOUT=${TIMEOUT:-300}
+PULL_SECRET=${PULL_SECRET:-}
+RUN=${RUN:-"python3 -c pass"}
+LBL=podstart-probe
+RID=$(date +%s)
+
+out() { printf '%s\n' "$*"; }
+now() { date +%s.%N; }
+iso2s() { [ -n "$1" ] && date -d "$1" +%s 2>/dev/null || echo ""; }
+sub() { awk -v a="$1" -v b="$2" 'BEGIN{ if (a==""||b=="") print "NA"; else printf "%.3f", b-a }'; }
+
+cleanup() { oc delete pod -n "$NS" -l "app=$LBL" --wait=false >/dev/null 2>&1; }
+trap cleanup EXIT INT TERM
+
+cmd_json() {
+  local s=$1 j="" w
+  for w in $s; do j="$j\"$w\","; done
+  printf '[%s]' "${j%,}"
+}
+
+pod_json() {
+  local name=$1 img=$2 policy=$3 cpu=$4 mem=$5 eph=$6 hard=$7 extra=${8:-}
+  local ps=""
+  [ -n "$PULL_SECRET" ] && ps="\"imagePullSecrets\":[{\"name\":\"$PULL_SECRET\"}],"
+  local sec=""
+  local vol=""
+  if [ "$hard" = 1 ]; then
+    sec="\"securityContext\":{\"allowPrivilegeEscalation\":false,\"readOnlyRootFilesystem\":true,\"runAsNonRoot\":true,\"capabilities\":{\"drop\":[\"ALL\"]},\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},"
+    vol="\"volumeMounts\":[{\"name\":\"ws\",\"mountPath\":\"/workspace\"},{\"name\":\"tmp\",\"mountPath\":\"/tmp\"}],"
+  fi
+  cat <<EOF
+{"apiVersion":"v1","kind":"Pod",
+ "metadata":{"name":"$name","labels":{"app":"$LBL","rid":"$RID"}},
+ "spec":{"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,
+  "activeDeadlineSeconds":600,$ps $extra
+  "volumes":[{"name":"ws","emptyDir":{"sizeLimit":"2Gi"}},{"name":"tmp","emptyDir":{"sizeLimit":"256Mi"}}],
+  "containers":[{"name":"c","image":"$img","imagePullPolicy":"$policy","command":$(cmd_json "$RUN"),
+   $sec $vol
+   "env":[{"name":"HOME","value":"/tmp"}],
+   "resources":{"requests":{"cpu":"$cpu","memory":"$mem","ephemeral-storage":"$eph"},
+                "limits":{"cpu":"1","memory":"2Gi","ephemeral-storage":"$eph"}}}]}}
+EOF
+}
+
+create() {
+  local name=$1; shift
+  local t0 res
+  t0=$(now)
+  res=$(pod_json "$name" "$@" | oc create -n "$NS" -f - 2>&1)
+  local rc=$?
+  echo "$t0|$rc|$res"
+}
+
+wait_done() {
+  local name=$1 end=$(( $(date +%s) + TIMEOUT )) ph
+  while [ "$(date +%s)" -lt "$end" ]; do
+    ph=$(oc get pod "$name" -n "$NS" -o jsonpath='{.status.phase}|{.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null)
+    case "$ph" in
+      Succeeded*|Failed*) now; return 0 ;;
+      *ErrImagePull*|*ImagePullBackOff*|*InvalidImageName*|*CreateContainerConfigError*|*CreateContainerError*) now; return 1 ;;
+    esac
+    sleep 0.5
+  done
+  now; return 2
+}
+
+report() {
+  local tag=$1 name=$2 t0=$3 t1=$4 wrc=$5
+  local j c sched init ready started fin node ph reason pull
+  j=$(oc get pod "$name" -n "$NS" -o jsonpath='{.metadata.creationTimestamp}|{.status.conditions[?(@.type=="PodScheduled")].lastTransitionTime}|{.status.conditions[?(@.type=="Initialized")].lastTransitionTime}|{.status.conditions[?(@.type=="ContainersReady")].lastTransitionTime}|{.status.containerStatuses[0].state.terminated.startedAt}|{.status.containerStatuses[0].state.terminated.finishedAt}|{.spec.nodeName}|{.status.phase}|{.status.containerStatuses[0].state.waiting.reason}{.status.containerStatuses[0].state.terminated.reason}|{.metadata.annotations.openshift\.io/scc}|{.status.qosClass}' 2>&1)
+  IFS='|' read -r c sched init ready started fin node ph reason scc qos <<<"$j"
+  c=$(iso2s "$c"); sched=$(iso2s "$sched"); started=$(iso2s "$started"); fin=$(iso2s "$fin")
+  pull=$(oc get events -n "$NS" --field-selector "involvedObject.name=$name" -o jsonpath='{range .items[*]}{.reason}={.message};{end}' 2>/dev/null | tr '\n' ' ')
+  out "$tag pod=$name rc=$wrc phase=$ph reason=$reason node=$node scc=$scc qos=$qos wall_s=$(sub "$t0" "$t1") create_to_sched_s=$(sub "$c" "$sched") create_to_start_s=$(sub "$c" "$started") run_s=$(sub "$started" "$fin")"
+  out "$tag events $pull"
+}
+
+one() {
+  local tag=$1 name=$2; shift 2
+  local r t0 rc msg t1 wrc
+  r=$(create "$name" "$@"); t0=${r%%|*}; rc=$(echo "$r" | cut -d'|' -f2); msg=$(echo "$r" | cut -d'|' -f3-)
+  if [ "$rc" != 0 ]; then out "$tag pod=$name create_rc=$rc $msg"; return; fi
+  t1=$(wait_done "$name"); wrc=$?
+  report "$tag" "$name" "$t0" "$t1" "$wrc"
+  oc delete pod "$name" -n "$NS" --wait=false >/dev/null 2>&1
+}
+
+out "== env"
+out "date $(date -u +%FT%TZ) rid=$RID ns=$NS image=$IMAGE extra=${EXTRA_IMAGES[*]:-none}"
+oc whoami 2>&1 | sed 's/^/whoami /'
+oc version 2>&1 | sed 's/^/version /'
+oc whoami --show-server 2>&1 | sed 's/^/server /'
+oc get clusterversion version -o jsonpath='{.status.desired.version}' 2>&1 | sed 's/^/clusterversion /'; echo
+
+out "== can-i"
+for r in "create pods" "delete pods" "get pods" "list events" "get pods/log" "create pods/exec" \
+         "create daemonsets.apps" "create deployments.apps" "create jobs.batch" \
+         "get nodes" "list nodes" "get resourcequotas" "get limitranges" "create networkpolicies.networking.k8s.io" \
+         "create secrets" "get imagestreams.image.openshift.io" "create imagestreamimports.image.openshift.io" \
+         "use securitycontextconstraints/restricted-v2" "use securitycontextconstraints/nonroot-v2" \
+         "create priorityclasses.scheduling.k8s.io" "create sandboxes.agents.x-k8s.io" "create sandboxwarmpools.extensions.agents.x-k8s.io"; do
+  printf 'can-i %s ' "$r"; oc auth can-i $r -n "$NS" 2>&1 | tr '\n' ' '; echo
+done
+oc auth can-i --list -n "$NS" 2>&1 | sed 's/^/can-i-list /'
+
+out "== namespace"
+oc get namespace "$NS" -o jsonpath='{.metadata.labels}{"\n"}{.metadata.annotations}{"\n"}' 2>&1 | sed 's/^/ns /'
+oc get serviceaccount default -n "$NS" -o jsonpath='{.imagePullSecrets}{"\n"}' 2>&1 | sed 's/^/default-sa-pullsecrets /'
+oc get secrets -n "$NS" --field-selector type=kubernetes.io/dockerconfigjson -o name 2>&1 | sed 's/^/pullsecret /'
+
+out "== quota"
+oc get resourcequota -n "$NS" -o yaml 2>&1 | sed 's/^/quota /'
+oc describe quota -n "$NS" 2>&1 | sed 's/^/quota-describe /'
+out "== limitrange"
+oc get limitrange -n "$NS" -o yaml 2>&1 | sed 's/^/limitrange /'
+oc get priorityclass 2>&1 | sed 's/^/priorityclass /'
+oc get runtimeclass 2>&1 | sed 's/^/runtimeclass /'
+oc get nodes -o wide 2>&1 | head -20 | sed 's/^/nodes /'
+
+out "== image inspect"
+for img in "$IMAGE" "${EXTRA_IMAGES[@]}"; do
+  command -v skopeo >/dev/null && skopeo inspect --no-tags "docker://$img" 2>&1 | grep -E '"(Digest|Created|Architecture|Os)"' | sed "s|^|skopeo $img |"
+  command -v skopeo >/dev/null && skopeo inspect --raw "docker://$img" 2>/dev/null | python3 -c 'import sys,json
+m=json.load(sys.stdin)
+L=m.get("layers") or []
+print("layers",len(L),"compressed_bytes",sum(l.get("size",0) for l in L), "mediaType", m.get("mediaType"))' 2>&1 | sed "s|^|manifest $img |"
+  oc image info "$img" 2>&1 | grep -E 'Digest|Size|Layers|Arch|OS' | sed "s|^|oc-image-info $img |"
+done
+
+out "== dry-run admission"
+for cpu in 10m 75m 250m 500m 1; do
+  for mem in 64Mi 128Mi 512Mi 1Gi 2Gi; do
+    for eph in 256Mi 2Gi 10Gi; do
+      r=$(pod_json "dry-$RID" "$IMAGE" IfNotPresent "$cpu" "$mem" "$eph" 1 | oc create -n "$NS" --dry-run=server -f - 2>&1 | tr '\n' ' ')
+      out "dryrun cpu=$cpu mem=$mem eph=$eph $r"
+    done
+  done
+done
+r=$(pod_json "dry-$RID" "$IMAGE" IfNotPresent 75m 128Mi 2Gi 0 | oc create -n "$NS" --dry-run=server -f - 2>&1 | tr '\n' ' ')
+out "dryrun soft-securitycontext $r"
+r=$(oc create deployment "dry-$RID" -n "$NS" --image="$IMAGE" --dry-run=server -o name 2>&1 | tr '\n' ' ')
+out "dryrun deployment $r"
+cat <<EOF | oc create -n "$NS" --dry-run=server -f - 2>&1 | sed 's/^/dryrun daemonset /'
+{"apiVersion":"apps/v1","kind":"DaemonSet","metadata":{"name":"prepull-$RID"},
+ "spec":{"selector":{"matchLabels":{"app":"prepull"}},"template":{"metadata":{"labels":{"app":"prepull"}},
+ "spec":{"automountServiceAccountToken":false,"containers":[{"name":"c","image":"$IMAGE","command":$(cmd_json "$RUN"),
+ "resources":{"requests":{"cpu":"1m","memory":"8Mi"},"limits":{"cpu":"10m","memory":"32Mi"}}}]}}}}
+EOF
+
+out "== sequential pulls"
+for img in "$IMAGE" "${EXTRA_IMAGES[@]}"; do
+  for policy in IfNotPresent Always; do
+    for hard in 1 0; do
+      for i in $(seq 1 "$ROUNDS"); do
+        one "seq img=$img policy=$policy hard=$hard round=$i" "seq-$RID-$policy-$hard-$i-$RANDOM" "$img" "$policy" 75m 128Mi 2Gi "$hard"
+      done
+    done
+  done
+done
+
+out "== spread across nodes"
+names=()
+for i in $(seq 1 "$SPREAD"); do
+  aff="\"affinity\":{\"podAntiAffinity\":{\"requiredDuringSchedulingIgnoredDuringExecution\":[{\"labelSelector\":{\"matchLabels\":{\"rid\":\"$RID\",\"grp\":\"spread\"}},\"topologyKey\":\"kubernetes.io/hostname\"}]}},"
+  n="spread-$RID-$i"
+  r=$(pod_json "$n" "$IMAGE" IfNotPresent 75m 128Mi 2Gi 1 "$aff" | sed "s/\"rid\":\"$RID\"}/\"rid\":\"$RID\",\"grp\":\"spread\"}/" | oc create -n "$NS" -f - 2>&1)
+  out "spread create $n $r"
+  names+=("$n|$(now)")
+done
+for e in "${names[@]}"; do
+  n=${e%%|*}; t0=${e#*|}
+  t1=$(wait_done "$n"); wrc=$?
+  report "spread" "$n" "$t0" "$t1" "$wrc"
+  oc get pod "$n" -n "$NS" -o jsonpath='{.status.conditions[?(@.type=="PodScheduled")].message}{"\n"}' 2>/dev/null | sed "s/^/spread sched-msg $n /"
+done
+oc delete pod -n "$NS" -l "app=$LBL,rid=$RID" --wait=true --timeout=120s >/dev/null 2>&1
+
+out "== burst"
+for b in $BURSTS; do
+  names=()
+  tb=$(now)
+  for i in $(seq 1 "$b"); do
+    n="burst-$RID-$b-$i"
+    r=$(pod_json "$n" "$IMAGE" IfNotPresent 75m 128Mi 2Gi 1 | oc create -n "$NS" -f - 2>&1 | tr '\n' ' ')
+    out "burst=$b create $n $r"
+    names+=("$n|$(now)")
+  done
+  for e in "${names[@]}"; do
+    n=${e%%|*}; t0=${e#*|}
+    oc get pod "$n" -n "$NS" >/dev/null 2>&1 || continue
+    t1=$(wait_done "$n"); wrc=$?
+    report "burst=$b" "$n" "$t0" "$t1" "$wrc"
+  done
+  out "burst=$b total_wall_s=$(sub "$tb" "$(now)")"
+  oc delete pod -n "$NS" -l "app=$LBL,rid=$RID" --wait=true --timeout=120s >/dev/null 2>&1
+done
+
+out "== fill until quota"
+OLD_RUN=$RUN
+RUN=${RUN_SLEEP:-"sleep 120"}
+for size in "10m 64Mi 256Mi" "75m 128Mi 2Gi" "250m 512Mi 2Gi"; do
+  set -- $size
+  k=0
+  for i in $(seq 1 "$FILL_MAX"); do
+    r=$(pod_json "fill-$RID-$1-$i" "$IMAGE" IfNotPresent "$1" "$2" "$3" 1 | oc create -n "$NS" -f - 2>&1 | tr '\n' ' ')
+    case "$r" in *created*) k=$i ;; *) out "fill size=$size stop_at=$i $r"; break ;; esac
+  done
+  out "fill size=$size admitted=$k"
+  sleep 5
+  oc get pods -n "$NS" -l "app=$LBL,rid=$RID" --no-headers 2>&1 | awk '{print $3}' | sort | uniq -c | sed "s/^/fill size=$size status /"
+  oc get events -n "$NS" --field-selector reason=FailedScheduling -o jsonpath='{range .items[*]}{.involvedObject.name}={.message}{"\n"}{end}' 2>/dev/null | grep "fill-$RID" | sed "s/^/fill size=$size failedscheduling /"
+  oc describe quota -n "$NS" 2>&1 | sed "s/^/fill size=$size quota /"
+  oc delete pod -n "$NS" -l "app=$LBL,rid=$RID" --wait=true --timeout=180s >/dev/null 2>&1
+done
+RUN=$OLD_RUN
+
+out "== emptydir limit"
+RUN="python3 -c open('/workspace/f','wb').write(bytes(400*1024*1024))"
+n="eph-$RID"
+r=$(pod_json "$n" "$IMAGE" IfNotPresent 75m 128Mi 2Gi 1 | sed 's/"sizeLimit":"2Gi"/"sizeLimit":"128Mi"/' | oc create -n "$NS" -f - 2>&1)
+out "eph create $r"
+t0=$(now); sleep 60; t1=$(now)
+oc get pod "$n" -n "$NS" -o jsonpath='phase={.status.phase} reason={.status.reason} msg={.status.message}{"\n"}' 2>&1 | sed 's/^/eph /'
+oc get events -n "$NS" --field-selector "involvedObject.name=$n" -o jsonpath='{range .items[*]}{.reason}={.message}{"\n"}{end}' 2>&1 | sed 's/^/eph event /'
+RUN=$OLD_RUN
+
+out "== in-pod checks"
+n="inpod-$RID"
+pod_json "$n" "$IMAGE" IfNotPresent 75m 128Mi 2Gi 1 | python3 -c '
+import sys,json
+p=json.load(sys.stdin)
+p["spec"]["containers"][0]["command"]=["sh","-c","id; uname -r; grep -E \"Seccomp|NoNewPrivs|CapEff\" /proc/self/status; getent hosts kubernetes.default.svc; echo dns_rc=$?; python3 -c \"import socket;socket.create_connection((\\\"1.1.1.1\\\",443),3)\"; echo egress_rc=$?; cat /sys/kernel/security/lsm; echo; python3 -c \"import ctypes;print(\\\"landlock_abi\\\",ctypes.CDLL(None).syscall(444,0,0,1))\"; df -h /workspace /tmp; nproc; cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/cpu.max 2>/dev/null"]
+print(json.dumps(p))' | oc create -n "$NS" -f - 2>&1 | sed 's/^/inpod create /'
+t0=$(now); t1=$(wait_done "$n"); wrc=$?
+report "inpod" "$n" "$t0" "$t1" "$wrc"
+oc logs "$n" -n "$NS" 2>&1 | sed 's/^/inpod log /'
+RUN=$OLD_RUN
+
+out "== done $(date -u +%FT%TZ)"
