@@ -1,50 +1,62 @@
-"""Zählt Jira-/Confluence-Anhänge, deren Titel vom echten Dateinamen abweicht."""
+"""Teilt abweichende Anhangstitel in Gruppen: nur was clean_name verstümmelt hat, zählt."""
 
+import re
 import sqlite3
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 db = sys.argv[1] if len(sys.argv) > 1 else "connectd.sqlite"
 conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
-
 rows = conn.execute(
     """
-    SELECT d.title, d.original_ref, COALESCE(o.source_type, '?') AS owner_source
-    FROM documents d
-    LEFT JOIN documents o ON o.document_id = d.owner_id
+    SELECT d.title, d.original_ref, COALESCE(o.source_type, '?') AS source
+    FROM documents d LEFT JOIN documents o ON o.document_id = d.owner_id
     WHERE d.source_type = 'attachment' AND d.orphaned_at IS NULL
     """
 ).fetchall()
 
 
-def real_name(ref: str) -> str:
-    """Dateiname aus original_ref; URL-Pfade und %-Kodierung aufgelöst."""
-    path = urlsplit(ref).path if "://" in ref else ref
-    return unquote(PurePosixPath(path.replace("\\", "/")).name)
+def base(value: str, *, decode: bool) -> str:
+    path = urlsplit(value).path if "://" in value else value
+    name = PurePosixPath(path.replace("\\", "/")).name
+    return unquote(name) if decode else name
 
 
-total, mangled = Counter(), Counter()
-examples: list[tuple[str, str, str]] = []
+def safe(name: str) -> str:
+    """Nachbau der Ersetzung beim Speichern: alles außer A-Za-z0-9._- wird _."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name)
+
+
+total = Counter()
+groups: dict[str, Counter] = defaultdict(Counter)
+examples: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
 for row in rows:
-    source = row["owner_source"]
-    name = real_name(row["original_ref"] or "")
-    if not name:
+    real = base(row["original_ref"] or "", decode=True)
+    if not real:
         continue
+    source = row["source"]
     total[source] += 1
-    if row["title"] != name:
-        mangled[source] += 1
-        if len(examples) < 15:
-            examples.append((source, row["title"], name))
+    title = base(row["title"] or "", decode=False)
+    raw_ref = base(row["original_ref"] or "", decode=False)
+    if title == real:
+        group = "gleich"
+    elif title.casefold() == real.casefold():
+        group = "nur Groß/klein"
+    elif title in (safe(real), safe(raw_ref)):
+        group = "VERSTÜMMELT (Fix hilft)"
+    else:
+        group = "anderer Name (Fix hilft nicht)"
+    groups[group][source] += 1
+    if group != "gleich" and len(examples[group]) < 5:
+        examples[group].append((source, row["title"], real))
 
-for source in sorted(total):
-    n, bad = total[source], mangled[source]
-    print(f"{source:12} {bad:6} / {n:6} abweichend ({bad / n:.1%})")
-all_bad, all_n = sum(mangled.values()), sum(total.values())
-if all_n:
-    print(f"{'gesamt':12} {all_bad:6} / {all_n:6} ({all_bad / all_n:.1%})")
-print()
-for source, title, name in examples:
-    print(f"[{source}] {title!r}  <-  {name!r}")
+for group, counts in groups.items():
+    line = ", ".join(f"{s} {counts[s]}/{total[s]}" for s in sorted(total))
+    print(f"{group:32} {sum(counts.values()):6}   ({line})")
+for group, items in examples.items():
+    print(f"\n{group}:")
+    for source, title, real in items:
+        print(f"  [{source}] {title!r}  <-  {real!r}")
