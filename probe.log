@@ -1,62 +1,141 @@
-"""Teilt abweichende Anhangstitel in Gruppen: nur was clean_name verstümmelt hat, zählt."""
+"""Structure-only probe for a .docx/.dotx.
+
+Usage: python docx_structure_probe.py <file.docx>
+"""
 
 import re
-import sqlite3
 import sys
-from collections import Counter, defaultdict
-from pathlib import PurePosixPath
-from urllib.parse import unquote, urlsplit
+import zipfile
+from collections import Counter
+from xml.etree import ElementTree as ET
 
-db = sys.argv[1] if len(sys.argv) > 1 else "connectd.sqlite"
-conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-conn.row_factory = sqlite3.Row
-rows = conn.execute(
-    """
-    SELECT d.title, d.original_ref, COALESCE(o.source_type, '?') AS source
-    FROM documents d LEFT JOIN documents o ON o.document_id = d.owner_id
-    WHERE d.source_type = 'attachment' AND d.orphaned_at IS NULL
-    """
-).fetchall()
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+W14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
+MASK = re.compile(r"x{2,}|dd\.mm\.yy(?:yy)?|<[^<>\n]{1,78}>|\[[^\[\]\n]{1,78}\]", re.I)
+PARTS = re.compile(r"word/(document|header\d*|footer\d*)\.xml$")
 
 
-def base(value: str, *, decode: bool) -> str:
-    path = urlsplit(value).path if "://" in value else value
-    name = PurePosixPath(path.replace("\\", "/")).name
-    return unquote(name) if decode else name
+def bookmark_kind(name: str) -> str:
+    for prefix in ("_Toc", "_Ref", "_GoBack", "_Hlk"):
+        if name.startswith(prefix):
+            return prefix
+    return "other"
 
 
-def safe(name: str) -> str:
-    """Nachbau der Ersetzung beim Speichern: alles außer A-Za-z0-9._- wird _."""
-    return re.sub(r"[^A-Za-z0-9._-]", "_", name)
-
-
-total = Counter()
-groups: dict[str, Counter] = defaultdict(Counter)
-examples: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
-for row in rows:
-    real = base(row["original_ref"] or "", decode=True)
-    if not real:
-        continue
-    source = row["source"]
-    total[source] += 1
-    title = base(row["title"] or "", decode=False)
-    raw_ref = base(row["original_ref"] or "", decode=False)
-    if title == real:
-        group = "gleich"
-    elif title.casefold() == real.casefold():
-        group = "nur Groß/klein"
-    elif title in (safe(real), safe(raw_ref)):
-        group = "VERSTÜMMELT (Fix hilft)"
+def sdt_kind(sdt) -> str:
+    pr = sdt.find(f"{W}sdtPr")
+    if pr is None:
+        return "unknown"
+    if pr.find(f"{W14}checkbox") is not None:
+        kind = "checkbox"
+    elif pr.find(f"{W}date") is not None:
+        kind = "date"
+    elif pr.find(f"{W}dropDownList") is not None or pr.find(f"{W}comboBox") is not None:
+        kind = "dropdown"
+    elif pr.find(f"{W}docPartObj") is not None:
+        kind = "docpart"
+    elif pr.find(f"{W}text") is not None:
+        kind = "plaintext"
     else:
-        group = "anderer Name (Fix hilft nicht)"
-    groups[group][source] += 1
-    if group != "gleich" and len(examples[group]) < 5:
-        examples[group].append((source, row["title"], real))
+        kind = "richtext"
+    if pr.find(f"{W}dataBinding") is not None:
+        kind += "+bound"
+    if pr.find(f"{W}showingPlcHdr") is not None:
+        kind += "+placeholder"
+    return kind
 
-for group, counts in groups.items():
-    line = ", ".join(f"{s} {counts[s]}/{total[s]}" for s in sorted(total))
-    print(f"{group:32} {sum(counts.values()):6}   ({line})")
-for group, items in examples.items():
-    print(f"\n{group}:")
-    for source, title, real in items:
-        print(f"  [{source}] {title!r}  <-  {real!r}")
+
+def table_info(tbl) -> str:
+    rows = tbl.findall(f"{W}tr")
+    cols = len(tbl.findall(f"{W}tblGrid/{W}gridCol"))
+    header_flag = sum(r.find(f"{W}trPr/{W}tblHeader") is not None for r in rows)
+    def merged(r):
+        return any(
+            tc.find(f"{W}tcPr/{W}gridSpan") is not None or tc.find(f"{W}tcPr/{W}vMerge") is not None
+            for tc in r.findall(f"{W}tc")
+        )
+    merged_rows = [i for i, r in enumerate(rows[:3]) if merged(r)]
+    nested = len(tbl.findall(f".//{W}tc//{W}tbl"))
+    return (
+        f"rows={len(rows)} cols={cols} tblHeader_rows={header_flag} "
+        f"merged_in_first3={merged_rows} nested_tables={nested}"
+    )
+
+
+def probe_part(name: str, root) -> None:
+    paras = list(root.iter(f"{W}p"))
+    c: Counter = Counter()
+    for p in paras:
+        own = [el for el in p.iter() if el is not p]
+        if any(el.tag == f"{W}tab" for el in own):
+            c["para_with_tab"] += 1
+        if any(el.tag == f"{W}bookmarkStart" for el in own):
+            c["para_with_bookmark"] += 1
+        if any(el.tag in (f"{W}fldChar", f"{W}fldSimple") for el in own):
+            c["para_with_field"] += 1
+        if any(el.tag == f"{W}sdt" for el in own):
+            c["para_with_sdt"] += 1
+        if p.find(f"{W}pPr/{W}numPr") is not None:
+            c["numbered_para"] += 1
+        text = "".join(t.text or "" for t in p.iter(f"{W}t"))
+        for m in MASK.findall(text):
+            c["mask:" + ("x..x" if m[:2].lower() == "xx" else "date" if "mm" in m.lower() else m[0] + ".." + m[-1])] += 1
+    bookmarks = Counter(bookmark_kind(b.get(f"{W}name", "")) for b in root.iter(f"{W}bookmarkStart"))
+    instr = "".join(t.text or "" for t in root.iter(f"{W}instrText")) + " ".join(
+        f.get(f"{W}instr", "") + " \x00 " for f in root.iter(f"{W}fldSimple")
+    )
+    fields = Counter(
+        w.upper() for w in re.findall(r"(?:^|\s)([A-Z][A-Za-z]+)\b", instr)
+        if w.upper() in {"PAGE", "NUMPAGES", "SECTIONPAGES", "TOC", "REF", "PAGEREF", "DOCPROPERTY",
+                         "DOCVARIABLE", "STYLEREF", "FORMCHECKBOX", "FORMTEXT", "FORMDROPDOWN",
+                         "DATE", "SAVEDATE", "CREATEDATE", "FILENAME", "MACROBUTTON", "SEQ", "HYPERLINK"}
+    )
+    sdts = Counter(sdt_kind(s) for s in root.iter(f"{W}sdt"))
+    legacy_cb = len(list(root.iter(f"{W}checkBox")))
+    textboxes = len(list(root.iter(f"{W}txbxContent")))
+    print(f"\n== {name}: paragraphs={len(paras)} textboxes={textboxes} legacy_checkboxes={legacy_cb}")
+    for label, counter in (("paragraphs", c), ("bookmarks", bookmarks), ("fields", fields), ("content_controls", sdts)):
+        if counter:
+            print(f"  {label}: " + ", ".join(f"{k}={v}" for k, v in sorted(counter.items())))
+    top_tables = [t for t in root.iter(f"{W}tbl")]
+    for i, tbl in enumerate(top_tables, 1):
+        print(f"  table {i}: {table_info(tbl)}")
+
+
+def main(path: str) -> None:
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        doc = ET.fromstring(z.read("word/document.xml"))
+        refs = Counter(
+            f"{r.tag.removeprefix(W)}:{r.get(f'{W}type')}"
+            for r in doc.iter() if r.tag in (f"{W}headerReference", f"{W}footerReference")
+        )
+        print(f"sections={len(list(doc.iter(f'{W}sectPr')))} header/footer refs: {dict(refs)}")
+        print(f"titlePg={len(list(doc.iter(f'{W}titlePg')))} "
+              f"customXml_items={sum(1 for n in names if re.match(r'customXml/item\d+\.xml$', n))} "
+              f"docProps_custom={'docProps/custom.xml' in names} "
+              f"settings_updateFields={'updateFields' in z.read('word/settings.xml').decode('utf8', 'ignore') if 'word/settings.xml' in names else None} "
+              f"macros={'word/vbaProject.bin' in names} glossary={'word/glossary/document.xml' in names}")
+        if "docProps/custom.xml" in names:
+            props = ET.fromstring(z.read("docProps/custom.xml"))
+            print(f"custom_properties={len(list(props))}")
+        for name in sorted(n for n in names if PARTS.match(n)):
+            probe_part(name, ET.fromstring(z.read(name)))
+    try:
+        sys.path.insert(0, ".")
+        from airbus_agent.ingest.attachments.docx_ooxml import _load_edit_doc, _paragraph_edit_issue
+        with open(path, "rb") as fh:
+            _, _, paragraphs = _load_edit_doc(fh.read())
+        issues = Counter(
+            f"{p.part.split('/')[-1]}: {issue}"
+            for p in paragraphs if (issue := _paragraph_edit_issue(p.element)) and p.text.strip()
+        )
+        print("\n== edit_docx would refuse (non-empty paragraphs):")
+        for k, v in sorted(issues.items()):
+            print(f"  {k} = {v}")
+    except ImportError:
+        print("\n(edit_docx check skipped: run from the repo root to include it)")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
